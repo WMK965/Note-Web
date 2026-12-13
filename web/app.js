@@ -19,6 +19,7 @@ let currentPDFKey = null;    // 当前 PDF 的 cache_key（路径哈希，用于
 let currentPDFFolder = '';   // 当前 PDF 所在的文件夹路径（用于返回按钮导航）
 let currentOutlineSources = []; // 当前实际生效的目录来源
 let currentHasGoodNotes = false; // 当前 PDF 是否有同名 GoodNotes 归档
+let autoTrackOutline = true;    // 打开目录时是否自动定位当前页（按文档记忆）
 let currentPage = 1;         // 当前页码
 let pageCount = 0;           // 当前 PDF 总页数
 let requestID = 0;           // 请求计数器，用于丢弃过时的页面加载请求
@@ -68,6 +69,8 @@ const OUTLINE_SOURCE_LABELS = {
     source_pdf: 'GoodNotes 来源 PDF 目录',
     pdf: 'PDF 本体目录',
 };
+
+const OUTLINE_SOURCE_ORDER = ['notes', 'source_pdf', 'pdf'];
 
 // ===== 工具函数 =====
 
@@ -1169,7 +1172,9 @@ function openMarksSidebar() {
         $('marks-sidebar').classList.add('open');
         $('marks-backdrop').classList.add('open');
     });
-    loadMarks();
+    autoTrackOutline = loadAutoTrackSetting(currentPDFKey);
+    updateOutlineMenuState();
+    loadMarks({ focusCurrent: autoTrackOutline });
 }
 
 /** 关闭侧边栏 */
@@ -1182,16 +1187,155 @@ function closeMarksSidebar() {
     }, 200);
 }
 
-/** 从后端加载标记列表 */
-async function loadMarks() {
+/** 从后端加载标记列表；focusCurrent 为 true 时按当前页定位到展开的目录来源 */
+async function loadMarks({ focusCurrent = false } = {}) {
     const list = $('marks-list');
     list.innerHTML = '<div class="marks-empty">加载中...</div>';
     try {
         currentMarks = await apiJSON(`/api/pdfs/${currentPDFKey}/marks`);
-        renderMarks(currentMarks || []);
+        const marks = currentMarks || [];
+        let target = null;
+        if (focusCurrent && !$('marks-sidebar').classList.contains('hidden')) {
+            target = selectExpandedOutlineTarget(marks, currentPage);
+            if (target) expandMarkAncestors(marks, target);
+        }
+        renderMarks(marks);
+        if (target) {
+            requestAnimationFrame(() => scrollMarksToTarget(target));
+        }
     } catch (e) {
         list.innerHTML = '<div class="marks-empty">加载失败</div>';
     }
+}
+
+/**
+ * 根据 parent_id 构建目录树和分组。
+ * 每组的 entries 按实际渲染顺序展开，供目录定位使用。
+ */
+function buildMarkGroups(marks) {
+    const childrenMap = new Map();
+    const roots = [];
+    for (const m of marks) {
+        if (m.parent_id) {
+            if (!childrenMap.has(m.parent_id)) childrenMap.set(m.parent_id, []);
+            childrenMap.get(m.parent_id).push(m);
+        } else {
+            roots.push(m);
+        }
+    }
+
+    const groups = [];
+    function addGroup(key, label, groupRoots) {
+        if (groupRoots.length === 0) return;
+        const entries = [];
+        const stack = [...groupRoots].reverse();
+        while (stack.length > 0) {
+            const node = stack.pop();
+            entries.push(node);
+            const children = childrenMap.get(node.id) || [];
+            for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+        }
+        groups.push({ key, label, roots: groupRoots, entries });
+    }
+
+    addGroup('user', '我的标记', roots.filter(m => !m.is_outline));
+    for (const source of OUTLINE_SOURCE_ORDER) {
+        addGroup(
+            'outline:' + source,
+            OUTLINE_SOURCE_LABELS[source] || source,
+            roots.filter(m => m.is_outline && m.outline_source === source)
+        );
+    }
+    return { groups, childrenMap };
+}
+
+/**
+ * 在已展开的三类目录来源中选择条目最多的一组，并找出当前页前后两项。
+ * 用户标记和折叠的分类不参与自动定位。
+ */
+function selectExpandedOutlineTarget(marks, page) {
+    const { groups } = buildMarkGroups(marks);
+    const candidates = [];
+
+    groups.forEach((group, index) => {
+        if (!group.key.startsWith('outline:')) return;
+        if (collapsedGroups.has(group.key)) return;
+
+        const pageEntries = group.entries.filter(m => m.page_num > 0);
+        if (pageEntries.length === 0) return;
+        const outlineCount = group.entries.filter(m => m.is_outline).length;
+        candidates.push({ group, index, pageEntries, outlineCount });
+    });
+
+    if (candidates.length === 0) return null;
+
+    // 多来源时选择条目最多的来源；数量相同则按 notes -> source_pdf -> pdf 的顺序。
+    candidates.sort((a, b) =>
+        b.outlineCount - a.outlineCount || a.index - b.index
+    );
+    const { group, pageEntries } = candidates[0];
+
+    let prev = null;
+    let next = null;
+    for (const mark of pageEntries) {
+        if (mark.page_num <= page) {
+            // 相同页码时取显示顺序靠后的一项
+            if (!prev || mark.page_num >= prev.page_num) prev = mark;
+        } else if (!next || mark.page_num < next.page_num) {
+            next = mark;
+        }
+    }
+
+    if (!prev && !next) return null;
+    return { group, prev, next };
+}
+
+/** 展开目标条目的祖先，确保前后两项可见；不改变分类本身的折叠状态 */
+function expandMarkAncestors(marks, target) {
+    if (!target) return;
+    const byID = new Map(marks.map(m => [m.id, m]));
+
+    for (const anchor of [target.prev, target.next]) {
+        if (!anchor) continue;
+        let current = anchor;
+        const seen = new Set();
+        while (current && current.parent_id && !seen.has(current.id)) {
+            seen.add(current.id);
+            const parent = byID.get(current.parent_id);
+            if (!parent) break;
+            collapsedMarks.delete(parent.id);
+            current = parent;
+        }
+    }
+}
+
+/** 将前后两项的垂直中点对齐到列表可视区中线；只有列表需要滚动时才执行 */
+function scrollMarksToTarget(target) {
+    if (!target) return;
+    const sidebar = $('marks-sidebar');
+    const list = $('marks-list');
+    if (!list || sidebar.classList.contains('hidden') || list.clientHeight === 0) return;
+
+    const prevEl = target.prev
+        ? list.querySelector(`.mark-item[data-id="${target.prev.id}"]`)
+        : null;
+    const nextEl = target.next
+        ? list.querySelector(`.mark-item[data-id="${target.next.id}"]`)
+        : null;
+    if (!prevEl && !nextEl) return;
+    if (list.scrollHeight <= list.clientHeight + 1) return;
+
+    const listRect = list.getBoundingClientRect();
+    const centerOf = el => {
+        const rect = el.getBoundingClientRect();
+        return rect.top - listRect.top + list.scrollTop + rect.height / 2;
+    };
+
+    const targetCenter = prevEl && nextEl
+        ? (centerOf(prevEl) + centerOf(nextEl)) / 2
+        : centerOf(prevEl || nextEl);
+    const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+    list.scrollTop = Math.max(0, Math.min(maxScroll, targetCenter - list.clientHeight / 2));
 }
 
 /**
@@ -1211,46 +1355,8 @@ function renderMarks(marks) {
         return;
     }
 
-    // 构建 parent_id -> children 映射
-    const childrenMap = new Map();
-    const roots = [];
-    for (const m of marks) {
-        if (m.parent_id) {
-            if (!childrenMap.has(m.parent_id)) childrenMap.set(m.parent_id, []);
-            childrenMap.get(m.parent_id).push(m);
-        } else {
-            roots.push(m);
-        }
-    }
-
     // 按真实来源分组；每套来源独立保留自己的树层级。
-    const userRoots = roots.filter(m => !m.is_outline);
-
-    const groups = [];
-    if (userRoots.length > 0) groups.push({ key: 'user', label: '我的标记', roots: userRoots });
-    for (const source of ['notes', 'source_pdf', 'pdf']) {
-        const sourceRoots = roots.filter(m => m.is_outline && m.outline_source === source);
-        if (sourceRoots.length > 0) {
-            groups.push({
-                key: 'outline:' + source,
-                label: OUTLINE_SOURCE_LABELS[source] || source,
-                roots: sourceRoots,
-            });
-        }
-    }
-
-    // 统计每组的节点数（含子项），显示在标题右侧
-    function countNodes(nodes) {
-        let total = 0;
-        const stack = [...nodes];
-        while (stack.length > 0) {
-            const node = stack.pop();
-            total++;
-            const children = childrenMap.get(node.id) || [];
-            for (const child of children) stack.push(child);
-        }
-        return total;
-    }
+    const { groups, childrenMap } = buildMarkGroups(marks);
 
     let html = '';
     // 递归渲染树节点
@@ -1292,7 +1398,7 @@ function renderMarks(marks) {
         html += `<div class="marks-section ${collapsed ? 'collapsed' : ''}" data-group="${group.key}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
             <span>${group.label}</span>
-            <span class="marks-section-count">${countNodes(group.roots)}</span>
+            <span class="marks-section-count">${group.entries.length}</span>
         </div>`;
         if (!collapsed) {
             for (const m of group.roots) renderNode(m, 0);
@@ -1494,15 +1600,41 @@ $('mark-title-input').addEventListener('keydown', e => {
     if (e.key === 'Enter') $('mark-add-btn').click();
 });
 
-// ===== 侧栏底部菜单：批量添加 / 刷新 / 多选目录来源 =====
+// ===== 侧栏底部菜单：批量添加 / 刷新 / 多选目录来源 / 自动跟踪 =====
 
 const marksMenu = $('marks-menu');
 let outlineSourcesBusy = false;
 let outlineSourcesExpanded = false;
 
+function autoTrackStorageKey(pdfKey) {
+    return pdfKey ? `pdf-${pdfKey}-toc-autotrack` : '';
+}
+
+function loadAutoTrackSetting(pdfKey) {
+    const key = autoTrackStorageKey(pdfKey);
+    if (!key) return true;
+    try {
+        const value = localStorage.getItem(key);
+        return value === null ? true : value !== '0';
+    } catch (e) {
+        return true;
+    }
+}
+
+function saveAutoTrackSetting(pdfKey, enabled) {
+    const key = autoTrackStorageKey(pdfKey);
+    if (!key) return;
+    try {
+        localStorage.setItem(key, enabled ? '1' : '0');
+    } catch (e) {
+        // localStorage 不可用时仅保留当前会话内的选择
+    }
+}
+
 function setCurrentOutlineState(pdf) {
     currentOutlineSources = Array.isArray(pdf.outline_sources) ? [...pdf.outline_sources] : [];
     currentHasGoodNotes = !!pdf.has_goodnotes;
+    autoTrackOutline = loadAutoTrackSetting(pdf.cache_key || currentPDFKey);
     updateOutlineMenuState();
 }
 
@@ -1512,6 +1644,11 @@ function updateOutlineMenuState(statusText = '') {
         input.checked = currentOutlineSources.includes(source);
         input.disabled = outlineSourcesBusy || (source !== 'pdf' && !currentHasGoodNotes);
     });
+    const autoTrack = $('menu-auto-track');
+    if (autoTrack) {
+        autoTrack.checked = autoTrackOutline;
+        autoTrack.disabled = !currentPDFKey;
+    }
     $('menu-force-refresh').disabled = outlineSourcesBusy;
     $('outline-source-summary').textContent = currentOutlineSources.length > 0
         ? `${currentOutlineSources.length} 项`
@@ -1541,6 +1678,7 @@ function closeMarksMenu() {
 }
 
 function openMarksMenu() {
+    updateOutlineMenuState();
     marksMenu.classList.remove('hidden');
     $('batch-add-btn').setAttribute('aria-expanded', 'true');
     setOutlineSourcesExpanded(false);
@@ -1602,6 +1740,17 @@ document.querySelectorAll('.menu-checkbox[data-outline-source]').forEach(input =
             .map(item => item.dataset.outlineSource);
         setOutlineSources(sources);
     });
+});
+
+$('menu-auto-track').addEventListener('change', e => {
+    autoTrackOutline = e.target.checked;
+    saveAutoTrackSetting(currentPDFKey, autoTrackOutline);
+    if (autoTrackOutline) {
+        loadMarks({ focusCurrent: true });
+        showToast('目录自动跟踪已开启');
+    } else {
+        showToast('目录自动跟踪已关闭');
+    }
 });
 
 $('menu-force-refresh').addEventListener('click', async () => {
