@@ -904,6 +904,7 @@ function applyTransform() {
     // transform-origin: 0 0（在 CSS 中设置），所以变换从图片左上角开始
     // 顺序：先平移再缩放 -> translate(panX, panY) scale(zoom)
     $('page-base').style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+    $('page-area').classList.toggle('zoomed', zoom > 1);
     $('page-area').style.cursor = zoom > 1 ? (mousePanning ? 'grabbing' : 'grab') : '';
 }
 
@@ -919,6 +920,7 @@ function resetZoom() {
     $('page-base').style.transform = '';
     $('page-base').classList.remove('smooth');
     $('page-overlay').style.transform = '';
+    $('page-area').classList.remove('zoomed');
     $('page-area').style.cursor = '';
 }
 
@@ -1136,7 +1138,7 @@ let mousePanning = false;
 $('page-area').addEventListener('mousedown', e => {
     if (e.button !== 0) return;             // 只处理左键
     if (zoom <= 1) return;                  // 仅缩放状态下平移
-    if (e.target.closest('.tap-zone') || e.target.closest('button')) return; // 不干扰按钮和点击区
+    if (e.target.closest('button')) return; // 不干扰按钮
     e.preventDefault();
     mousePanning = true;
     panStartX = e.clientX;
@@ -1154,7 +1156,7 @@ document.addEventListener('mousemove', e => {
 document.addEventListener('mouseup', () => {
     if (mousePanning) {
         mousePanning = false;
-        $('page-area').style.cursor = '';
+        $('page-area').style.cursor = zoom > 1 ? 'grab' : '';
     }
 });
 

@@ -235,6 +235,8 @@ html, body {
 .tap-zone { position: absolute; top: 0; bottom: 0; width: 25%; z-index: 5; }
 .tap-left { left: 0; }
 .tap-right { right: 0; }
+/* 放大后翻页点击区不再生效，避免挡住拖拽平移 */
+.page-area.zoomed .tap-zone { pointer-events: none; }
 
 .reader-footer {
     display: flex; align-items: center; gap: 8px;
